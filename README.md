@@ -189,6 +189,8 @@ npm run typecheck
 pi -e ./extensions/session-webhook.ts
 ```
 
+To release, run `npm version <patch|minor|major> --no-git-tag-version`, add a matching entry to `CHANGELOG.md`, and merge to `main`. GitHub Actions then publishes the new version to npm and creates the tag and GitHub release. Merges that don't change the version publish nothing.
+
 ## License
 
 [MIT](LICENSE)
