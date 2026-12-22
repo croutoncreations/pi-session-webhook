@@ -1,5 +1,5 @@
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
-import { createServer, type AddressInfo } from 'node:net';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { connect, createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -19,29 +19,51 @@ async function freePort(): Promise<number> {
   return result;
 }
 
-async function openSession(id: string, { mode = 'tui', idle = true, accepts = true } = {}) {
+async function openSession(id: string, { mode = 'tui', setupDir = dir } = {}) {
   const handlers = new Map<string, (event: any, ctx: any) => any>();
   const sent: Array<{ text: string; deliverAs: string }> = [];
+  const copied: string[] = [];
+  const state = { idle: true, model: {} as object | undefined };
+  let command: (args: string, ctx: any) => Promise<void>;
   const ctx = {
     mode,
     hasUI: true,
-    isIdle: () => idle,
+    isIdle: () => state.idle,
+    get model() {
+      return state.model;
+    },
     sessionManager: { getSessionId: () => id },
     ui: { notify: vi.fn() },
   };
   const pi = {
     on: (event: string, handler: any) => handlers.set(event, handler),
-    registerCommand: () => undefined,
+    registerCommand: (_name: string, definition: any) => (command = definition.handler),
     sendUserMessage(text: string, options: { deliverAs: string }) {
-      if (!accepts) return;
       sent.push({ text, deliverAs: options.deliverAs });
-      handlers.get('input')!({ source: 'extension', text }, ctx);
     },
   };
-  createSessionWebhook(pi as any, { dir, port, retryMs: 20, acceptTimeoutMs: 100 });
+  createSessionWebhook(pi as any, {
+    dir: setupDir,
+    port,
+    retryMs: 20,
+    sessionTimeoutMs: 100,
+    copy: async (text) => void copied.push(text),
+  });
   await handlers.get('session_start')!({}, ctx);
   const session = {
     sent,
+    copied,
+    state,
+    notify: ctx.ui.notify,
+    startRun() {
+      state.idle = false;
+      handlers.get('before_agent_start')!({}, ctx);
+    },
+    settle() {
+      state.idle = true;
+      handlers.get('agent_settled')!({}, ctx);
+    },
+    webhookCommand: () => command('', ctx),
     stop: async () => handlers.get('session_shutdown')!({}, ctx),
   };
   open.push(session);
@@ -71,11 +93,12 @@ describe('session webhook', () => {
 
   test('routes each message to the session named in the URL', async () => {
     const a = await openSession('a');
-    const b = await openSession('b', { idle: false });
+    const b = await openSession('b');
+    b.startRun();
 
     const toB = await post('b', { message: 'hi b', deliverAs: 'followUp' });
     expect(toB.status).toBe(202);
-    expect(await toB.json()).toEqual({ sessionId: 'b', status: 'queued', deliverAs: 'followUp' });
+    expect(await toB.json()).toEqual({ sessionId: 'b', status: 'submitted', deliverAs: 'followUp' });
     expect((await post('a', { message: 'hi a' })).status).toBe(202);
 
     expect(a.sent).toEqual([{ text: 'hi a', deliverAs: 'steer' }]);
@@ -119,9 +142,79 @@ describe('session webhook', () => {
     expect(a.sent.map((entry) => entry.text)).toEqual(['[webhook: ci] build failed', 'plain']);
   });
 
-  test('does not report success when Pi drops the message', async () => {
-    await openSession('a', { accepts: false });
-    expect((await post('a', { message: 'hi' })).status).toBe(503);
+  test('sends nothing in states where Pi would drop the message', async () => {
+    const a = await openSession('a');
+    a.state.model = undefined;
+    expect((await post('a', { message: 'no model' })).status).toBe(503);
+    a.state.model = {};
+
+    a.startRun();
+    a.settle();
+    a.state.idle = false; // busy without a run: /compact
+    expect((await post('a', { message: 'compacting' })).status).toBe(503);
+    expect(a.sent).toEqual([]);
+
+    a.state.idle = true;
+    expect((await post('a', { message: 'ok' })).status).toBe(202);
+    expect(a.sent).toHaveLength(1);
+  });
+
+  test('answers 504 when the session process does not respond', async () => {
+    const a = await openSession('a');
+    await a.stop();
+    await openSession('b');
+    const { createHash } = await import('node:crypto');
+    const name = createHash('sha256').update('a').digest('hex').slice(0, 16);
+    const silent = createServer(() => undefined);
+    await new Promise<void>((resolve) => silent.listen(path.join(dir, 'sockets', `${name}.sock`), resolve));
+    try {
+      await vi.waitFor(async () => expect((await post('a', { message: 'hi' })).status).toBe(504));
+    } finally {
+      silent.close();
+    }
+  });
+
+  test('rebinds when another process removes its socket', async () => {
+    await openSession('a');
+    const [socket] = await readdir(path.join(dir, 'sockets'));
+    await rm(path.join(dir, 'sockets', socket!));
+    await vi.waitFor(async () => expect((await post('a', { message: 'hi' })).status).toBe(202));
+  });
+
+  test('a stalled client does not hold connections open after shutdown', async () => {
+    const a = await openSession('a');
+    const client = connect(port, '127.0.0.1');
+    client.on('error', () => undefined);
+    await new Promise<void>((resolve) => client.once('connect', () => resolve()));
+    client.write('POST /sessions/a/messages HTTP/1.1\r\n');
+    const closed = new Promise<void>((resolve) => client.once('close', () => resolve()));
+    client.resume();
+    await a.stop();
+    await closed;
+  });
+
+  test('/webhook copies a command that works', async () => {
+    const a = await openSession('a');
+    await a.webhookCommand();
+    const { execFile } = await import('node:child_process');
+    await new Promise<void>((resolve, reject) =>
+      execFile('sh', ['-c', a.copied[0]!], (error) => (error ? reject(error) : resolve())),
+    );
+    expect(a.sent.map((entry) => entry.text)).toEqual(['Hello from the webhook']);
+  });
+
+  test('/webhook warns when the port belongs to another Pi setup', async () => {
+    await openSession('a');
+    const setupDir = await mkdtemp(path.join(tmpdir(), 'wh-'));
+    try {
+      await writeFile(path.join(setupDir, 'token'), 'other\n');
+      const b = await openSession('b', { setupDir });
+      await b.webhookCommand();
+      expect(b.copied).toEqual([]);
+      expect(b.notify).toHaveBeenCalledWith(expect.stringContaining('PI_WEBHOOK_PORT'), 'warning');
+    } finally {
+      await rm(setupDir, { recursive: true, force: true });
+    }
   });
 
   test('one-shot runs are not reachable', async () => {

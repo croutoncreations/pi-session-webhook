@@ -31,7 +31,14 @@
       "./extensions/session-webhook.ts"
     ]
   },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "os": [
+    "!win32"
+  ],
   "scripts": {
+    "prepublishOnly": "npm run typecheck && npm test",
     "test": "vitest run",
     "typecheck": "tsc"
   },
@@ -40,7 +47,7 @@
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^1.11.0",
-    "@types/node": "^24.0.0",
+    "@types/node": "^22.19.0",
     "typescript": "^5.9.0",
     "vitest": "^3.2.0"
   }

@@ -11,7 +11,7 @@
  * routes requests to those sockets; the others keep retrying, so one takes over when it exits.
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmod, link, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, link, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import {
   createServer,
   request as httpRequest,
@@ -23,14 +23,22 @@ import { connect, type ListenOptions } from 'node:net';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import {
+  copyToClipboard,
+  getAgentDir,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from '@earendil-works/pi-coding-agent';
 
-const SERVICE = 'pi-session-webhook';
 const HOST = '127.0.0.1';
 const DEFAULT_PORT = 7788;
 const RETRY_MS = 2_000;
-const ACCEPT_TIMEOUT_MS = 5_000;
+const SESSION_TIMEOUT_MS = 10_000;
+const CLOSE_GRACE_MS = 500;
+const MAX_CONNECTIONS = 100;
 const MAX_BODY_BYTES = 1024 * 1024;
+// macOS allows 104 bytes including the terminator; Linux allows 108.
+const MAX_SOCKET_PATH_BYTES = 103;
 const MESSAGE_PATH = /^\/sessions\/([^/]+)\/messages$/;
 // No brackets or line breaks, so a source cannot break out of its label.
 const SOURCE = /^[\w.:/@# -]{1,64}$/;
@@ -41,15 +49,8 @@ export interface WebhookOptions {
   dir: string;
   port: number;
   retryMs?: number;
-  acceptTimeoutMs?: number;
-}
-
-function defaultOptions(): WebhookOptions {
-  const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(homedir(), '.pi', 'agent');
-  return {
-    dir: path.join(agentDir, 'session-webhook'),
-    port: Number(process.env.PI_WEBHOOK_PORT) || DEFAULT_PORT,
-  };
+  sessionTimeoutMs?: number;
+  copy?: (text: string) => Promise<void>;
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -62,7 +63,7 @@ function reply(res: ServerResponse, status: number, body: Record<string, unknown
   res.end(`${JSON.stringify(body)}\n`);
 }
 
-// Hashed because Unix socket paths are limited to about 104 bytes on macOS.
+// Hashed to keep the path short and to keep caller-supplied IDs out of the file system.
 function socketPath(dir: string, sessionId: string): string {
   const name = createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
   return path.join(dir, 'sockets', `${name}.sock`);
@@ -86,6 +87,11 @@ async function loadToken(dir: string): Promise<string> {
     await rm(tmp, { force: true });
   }
   return (await readFile(file, 'utf8')).trim();
+}
+
+/** Public ID that lets /webhook tell whether the port belongs to this Pi setup or another one. */
+function setupId(token: string): string {
+  return createHash('sha256').update(`setup:${token}`).digest('hex').slice(0, 16);
 }
 
 function authorized(req: IncomingMessage, token: string): boolean {
@@ -136,17 +142,27 @@ function socketIsLive(file: string): Promise<boolean> {
   });
 }
 
+function exists(file: string): Promise<boolean> {
+  return access(file).then(
+    () => true,
+    () => false,
+  );
+}
+
 function close(server: Server | undefined) {
-  server?.close();
-  server?.closeIdleConnections();
+  if (!server) return;
+  server.close();
+  server.closeIdleConnections();
+  // Let active requests finish, but do not let a stalled client keep Pi from exiting.
+  setTimeout(() => server.closeAllConnections(), CLOSE_GRACE_MS).unref();
 }
 
 /** Handler for the shared TCP port: authenticate, then pass the request to the session's socket. */
-function createRouter(dir: string, token: string) {
+function createRouter(dir: string, token: string, timeout: number) {
   return (req: IncomingMessage, res: ServerResponse) => {
     const pathname = (req.url ?? '').split('?')[0]!;
     if (req.method === 'GET' && pathname === '/health') {
-      reply(res, 200, { service: SERVICE });
+      reply(res, 200, { id: setupId(token) });
       return;
     }
     if (!authorized(req, token)) {
@@ -171,20 +187,28 @@ function createRouter(dir: string, token: string) {
     }
 
     const upstream = httpRequest(
-      { socketPath: socketPath(dir, sessionId), method: 'POST', path: '/', agent: false },
+      { socketPath: socketPath(dir, sessionId), method: 'POST', path: '/', agent: false, timeout },
       (response) => {
+        if (res.headersSent) return;
         res.writeHead(response.statusCode ?? 502, {
           'content-type': 'application/json',
           connection: 'close',
         });
+        response.on('error', () => res.destroy());
         response.pipe(res);
       },
     );
+    upstream.on('timeout', () => {
+      reply(res, 504, {
+        error: 'The session did not answer, for example because Pi is suspended. The message may still arrive.',
+      });
+      upstream.destroy();
+    });
     upstream.on('error', (error) => {
       if (['ENOENT', 'ECONNREFUSED'].includes(errorCode(error) ?? '')) {
         reply(res, 404, { error: `Session ${sessionId} is not open in Pi` });
       } else {
-        reply(res, 502, { error: 'Lost contact with the session; delivery is unknown' });
+        reply(res, 502, { error: 'Lost contact with the session. The message may have arrived.' });
       }
     });
     res.on('close', () => upstream.destroy());
@@ -193,32 +217,27 @@ function createRouter(dir: string, token: string) {
 }
 
 export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) {
-  const { dir, port, retryMs = RETRY_MS, acceptTimeoutMs = ACCEPT_TIMEOUT_MS } = options;
-  const waiting: Array<{ text: string; accept: () => void }> = [];
+  const {
+    dir,
+    port,
+    retryMs = RETRY_MS,
+    sessionTimeoutMs = SESSION_TIMEOUT_MS,
+    copy = copyToClipboard,
+  } = options;
   let stopCurrent: (() => void) | undefined;
+  let running = false;
 
   /**
-   * sendUserMessage() returns nothing and drops the message in some states, such as during
-   * /compact. Pi's input event is the first sign that it took the message.
+   * sendUserMessage() returns nothing and only reports failures in the UI, so check first for the
+   * states in which Pi would drop the message. Returns the reason, or undefined if it can be sent.
    */
-  function send(text: string, deliverAs: DeliverAs): Promise<boolean> {
-    return new Promise((resolve, reject) => {
-      const finish = (accepted: boolean) => {
-        clearTimeout(timer);
-        const index = waiting.indexOf(entry);
-        if (index >= 0) waiting.splice(index, 1);
-        resolve(accepted);
-      };
-      const entry = { text, accept: () => finish(true) };
-      const timer = setTimeout(() => finish(false), acceptTimeoutMs);
-      waiting.push(entry);
-      try {
-        pi.sendUserMessage(text, { deliverAs });
-      } catch (error) {
-        finish(false);
-        reject(error);
-      }
-    });
+  function whyNotReady(ctx: ExtensionContext): string | undefined {
+    if (ctx.isIdle()) {
+      running = false;
+      return ctx.model ? undefined : 'No model is selected in this session';
+    }
+    // Pi queues messages during a run. Busy without a run means /compact or a branch summary.
+    return running ? undefined : 'Pi is compacting or just starting a turn';
   }
 
   async function receive(
@@ -240,7 +259,7 @@ export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) 
       return;
     }
     const message = body?.message;
-    const deliverAs = body?.deliverAs ?? 'steer';
+    const deliverAs: unknown = body?.deliverAs ?? ('steer' satisfies DeliverAs);
     if (typeof message !== 'string' || !message.trim()) {
       reply(res, 400, { error: '"message" must be a non-empty string' });
       return;
@@ -257,14 +276,13 @@ export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) 
       return;
     }
     const text = source === undefined ? message : `[webhook: ${source.trim()}] ${message}`;
-    const wasIdle = ctx.isIdle();
-    if (!(await send(text, deliverAs))) {
-      reply(res, 503, {
-        error: 'Pi did not confirm the message. The session may be compacting; check it, then retry.',
-      });
+    const problem = whyNotReady(ctx);
+    if (problem) {
+      reply(res, 503, { error: `${problem}. Nothing was sent; try again later.` });
       return;
     }
-    reply(res, 202, { sessionId, status: wasIdle ? 'started' : 'queued', deliverAs });
+    pi.sendUserMessage(text, { deliverAs });
+    reply(res, 202, { sessionId, status: 'submitted', deliverAs });
   }
 
   function start(ctx: ExtensionContext) {
@@ -278,10 +296,19 @@ export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) 
     let router: Server | undefined;
 
     async function bind() {
-      if (binding || stopped || (sessionServer && router)) return;
+      if (binding || stopped) return;
       binding = true;
       try {
+        // If two processes recover the same stale socket, one can delete the other's. Rebind then.
+        if (sessionServer && !(await exists(file))) {
+          close(sessionServer);
+          sessionServer = undefined;
+        }
+        if (sessionServer && router) return;
         if (token === undefined) {
+          if (Buffer.byteLength(file) > MAX_SOCKET_PATH_BYTES) {
+            throw new Error(`the path to Pi's agent directory is too long for a Unix socket: ${file}`);
+          }
           await mkdir(path.join(dir, 'sockets'), { recursive: true, mode: 0o700 });
           // The sockets have no token check of their own, so keep other users out of the directory.
           await chmod(dir, 0o700);
@@ -290,20 +317,24 @@ export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) 
         if (!sessionServer && !stopped) {
           const server = createServer((req, res) => {
             receive(req, res, ctx, sessionId).catch(() =>
-              reply(res, 503, { error: 'The session closed or could not take the message' }),
+              reply(res, 503, { error: 'The session is closing. Nothing was sent.' }),
             );
           });
           let bound = await listen(server, { path: file });
           // A crashed process leaves its socket file behind. A live one means that the same
           // session is open in another Pi process, which keeps receiving its messages.
-          if (!bound && !(await socketIsLive(file))) {
+          if (!bound && !(await socketIsLive(file)) && !stopped) {
             await rm(file, { force: true });
             bound = await listen(server, { path: file });
           }
           if (bound) sessionServer = server;
         }
         if (!router && !stopped) {
-          const server = createServer(createRouter(dir, token));
+          const server = createServer(
+            { headersTimeout: 10_000, requestTimeout: 15_000, connectionsCheckingInterval: 5_000 },
+            createRouter(dir, token, sessionTimeoutMs),
+          );
+          server.maxConnections = MAX_CONNECTIONS;
           if (await listen(server, { host: HOST, port })) router = server;
         }
       } catch (error) {
@@ -345,32 +376,47 @@ export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) 
     stopCurrent = undefined;
   });
 
-  pi.on('input', (event) => {
-    if (event.source === 'extension') {
-      waiting.find((entry) => entry.text === event.text)?.accept();
-    }
-    return { action: 'continue' };
+  pi.on('before_agent_start', () => {
+    running = true;
+  });
+
+  pi.on('agent_settled', () => {
+    running = false;
   });
 
   pi.registerCommand('webhook', {
-    description: 'Show how to send a message to this session through the local webhook',
+    description: 'Copy a curl command that sends a message to this session',
     handler: async (_args, ctx) => {
       const base = `http://${HOST}:${port}`;
-      const healthy = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1_000) })
-        .then(async (res) => ((await res.json()) as { service?: string }).service === SERVICE)
+      const tokenFile = path.join(dir, 'token');
+      const ours = await Promise.all([
+        fetch(`${base}/health`, { signal: AbortSignal.timeout(1_000) }).then((res) => res.json()),
+        readFile(tokenFile, 'utf8'),
+      ])
+        .then(([health, token]) => (health as { id?: string }).id === setupId(token.trim()))
         .catch(() => false);
-      if (!healthy) {
+      if (!ours) {
         ctx.ui.notify(
-          `The webhook is not answering on ${base}. Another program may be using the port; set PI_WEBHOOK_PORT to change it.`,
+          `The webhook is not available on ${base}. Another program or Pi setup may be using the port; set PI_WEBHOOK_PORT to change it.`,
           'warning',
         );
         return;
       }
+      const shortFile = tokenFile.replace(`${homedir()}/`, '~/');
+      const command = [
+        `curl -X POST ${base}/sessions/${ctx.sessionManager.getSessionId()}/messages \\`,
+        `  -H "Authorization: Bearer $(cat ${/^[\w~./-]+$/.test(shortFile) ? shortFile : `'${tokenFile}'`})" \\`,
+        `  -d '{"message":"Hello from the webhook"}'`,
+      ].join('\n');
+      const copied = await copy(command).then(
+        () => true,
+        () => false,
+      );
       ctx.ui.notify(
         [
-          `curl -X POST ${base}/sessions/${ctx.sessionManager.getSessionId()}/messages \\`,
-          `  -H "Authorization: Bearer $(cat '${path.join(dir, 'token')}')" \\`,
-          `  -d '{"message":"Hello from the webhook"}'`,
+          copied ? 'Copied to the clipboard:' : 'Run this in another terminal:',
+          '',
+          command,
           '',
           'Optional fields:',
           '  "source":"ci"            start the message with [webhook: ci]',
@@ -383,5 +429,8 @@ export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) 
 }
 
 export default function sessionWebhook(pi: ExtensionAPI) {
-  createSessionWebhook(pi, defaultOptions());
+  createSessionWebhook(pi, {
+    dir: path.join(getAgentDir(), 'session-webhook'),
+    port: Number(process.env.PI_WEBHOOK_PORT) || DEFAULT_PORT,
+  });
 }
