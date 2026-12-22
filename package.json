@@ -1,6 +1,6 @@
 {
   "name": "pi-session-webhook",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Let CI, bots, scripts and other agents send messages into a running Pi coding agent session.",
   "type": "module",
   "license": "MIT",
