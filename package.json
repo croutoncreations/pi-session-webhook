@@ -29,7 +29,9 @@
   "pi": {
     "extensions": [
       "./extensions/session-webhook.ts"
-    ]
+    ],
+    "image": "https://raw.githubusercontent.com/jfox85/pi-session-webhook/main/assets/demo.gif",
+    "video": "https://raw.githubusercontent.com/jfox85/pi-session-webhook/main/assets/demo.mp4"
   },
   "engines": {
     "node": ">=22.19.0"
