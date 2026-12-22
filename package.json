@@ -7,10 +7,10 @@
   "author": "Jon Fox",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jfox85/pi-session-webhook.git"
+    "url": "git+https://github.com/croutoncreations/pi-session-webhook.git"
   },
-  "homepage": "https://github.com/jfox85/pi-session-webhook#readme",
-  "bugs": "https://github.com/jfox85/pi-session-webhook/issues",
+  "homepage": "https://github.com/croutoncreations/pi-session-webhook#readme",
+  "bugs": "https://github.com/croutoncreations/pi-session-webhook/issues",
   "keywords": [
     "pi-package",
     "pi",
@@ -30,8 +30,8 @@
     "extensions": [
       "./extensions/session-webhook.ts"
     ],
-    "image": "https://raw.githubusercontent.com/jfox85/pi-session-webhook/main/assets/social-card.png",
-    "video": "https://raw.githubusercontent.com/jfox85/pi-session-webhook/main/assets/demo.mp4"
+    "image": "https://raw.githubusercontent.com/croutoncreations/pi-session-webhook/main/assets/social-card.png",
+    "video": "https://raw.githubusercontent.com/croutoncreations/pi-session-webhook/main/assets/demo.mp4"
   },
   "engines": {
     "node": ">=22.19.0"

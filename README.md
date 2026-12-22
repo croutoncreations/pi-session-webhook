@@ -6,14 +6,14 @@ Something happens that your agent should know about: CI fails, a deploy finishes
 
 The agent might be in the middle of a task, or it might have finished and be sitting idle. Either way, the message goes to the session that did the work, so the agent can follow up with the context it already has instead of starting from scratch.
 
-![A message sent from another terminal arrives in a Pi session, and the agent fixes the failing test](https://raw.githubusercontent.com/jfox85/pi-session-webhook/main/assets/demo.gif)
+![A message sent from another terminal arrives in a Pi session, and the agent fixes the failing test](https://raw.githubusercontent.com/croutoncreations/pi-session-webhook/main/assets/demo.gif)
 
 ## Quick start
 
 **1. Install the extension**
 
 ```bash
-pi install npm:pi-session-webhook
+pi install git:github.com/croutoncreations/pi-session-webhook
 ```
 
 **2. Open Pi and run `/webhook`**
