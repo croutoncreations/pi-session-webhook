@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { connect, createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -23,7 +24,11 @@ async function openSession(id: string, { mode = 'tui', setupDir = dir } = {}) {
   const handlers = new Map<string, (event: any, ctx: any) => any>();
   const sent: Array<{ text: string; deliverAs: string }> = [];
   const copied: string[] = [];
-  const state = { idle: true, model: {} as object | undefined };
+  const state = {
+    idle: true,
+    model: {} as object | undefined,
+    signal: undefined as AbortSignal | undefined,
+  };
   let command: (args: string, ctx: any) => Promise<void>;
   const ctx = {
     mode,
@@ -31,6 +36,9 @@ async function openSession(id: string, { mode = 'tui', setupDir = dir } = {}) {
     isIdle: () => state.idle,
     get model() {
       return state.model;
+    },
+    get signal() {
+      return state.signal;
     },
     sessionManager: { getSessionId: () => id },
     ui: { notify: vi.fn() },
@@ -57,11 +65,7 @@ async function openSession(id: string, { mode = 'tui', setupDir = dir } = {}) {
     notify: ctx.ui.notify,
     startRun() {
       state.idle = false;
-      handlers.get('before_agent_start')!({}, ctx);
-    },
-    settle() {
-      state.idle = true;
-      handlers.get('agent_settled')!({}, ctx);
+      state.signal = new AbortController().signal;
     },
     webhookCommand: () => command('', ctx),
     stop: async () => handlers.get('session_shutdown')!({}, ctx),
@@ -148,8 +152,6 @@ describe('session webhook', () => {
     expect((await post('a', { message: 'no model' })).status).toBe(503);
     a.state.model = {};
 
-    a.startRun();
-    a.settle();
     a.state.idle = false; // busy without a run: /compact
     expect((await post('a', { message: 'compacting' })).status).toBe(503);
     expect(a.sent).toEqual([]);
@@ -171,6 +173,25 @@ describe('session webhook', () => {
       await vi.waitFor(async () => expect((await post('a', { message: 'hi' })).status).toBe(504));
     } finally {
       silent.close();
+    }
+  });
+
+  test('processes that recover a crashed session at once leave one reachable owner', async () => {
+    const seed = await openSession('seed');
+    const file = path.join(dir, 'sockets', (await readdir(path.join(dir, 'sockets')))[0]!);
+    for (let round = 0; round < 10; round++) {
+      await seed.stop();
+      for (const session of open) await session.stop();
+      // A process that is killed while listening leaves its socket file behind.
+      const script = `require('net').createServer().listen(${JSON.stringify(file)}, () => process.kill(process.pid, 'SIGKILL'))`;
+      spawnSync(process.execPath, ['-e', script]);
+      expect((await stat(file)).isSocket()).toBe(true);
+
+      const owners = await Promise.all([1, 2, 3].map(() => openSession('seed')));
+      await vi.waitFor(async () => expect((await post('seed', { message: 'one' })).status).toBe(202));
+      expect((await post('seed', { message: 'two' })).status).toBe(202);
+      expect(owners.flatMap((owner) => owner.sent)).toHaveLength(2);
+      expect(owners.filter((owner) => owner.sent.length > 0)).toHaveLength(1);
     }
   });
 

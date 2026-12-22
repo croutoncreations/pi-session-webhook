@@ -65,7 +65,7 @@ If the session is idle, the message starts a turn right away.
 | `400`, `413` | The body is invalid, or larger than 1 MB. |
 | `401` | The token is missing or wrong. |
 | `404` | That session is not open in Pi. |
-| `503` | Pi can't take messages right now, for example during `/compact`. Nothing was sent, so you can retry. |
+| `503` | Pi can't take messages right now, for example while it compacts the session. Nothing was sent, so you can retry. |
 | `502`, `504` | The session stopped responding. The message may have arrived, so check before you retry. |
 
 Pi doesn't confirm that a turn has started. After a `202`, a message can still be lost if, for example, the session's login has expired. Pi shows that error in the session.

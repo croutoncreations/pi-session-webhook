@@ -11,7 +11,7 @@
  * routes requests to those sockets; the others keep retrying, so one takes over when it exits.
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { access, chmod, link, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, link, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import {
   createServer,
   request as httpRequest,
@@ -37,8 +37,8 @@ const SESSION_TIMEOUT_MS = 10_000;
 const CLOSE_GRACE_MS = 500;
 const MAX_CONNECTIONS = 100;
 const MAX_BODY_BYTES = 1024 * 1024;
-// macOS allows 104 bytes including the terminator; Linux allows 108.
-const MAX_SOCKET_PATH_BYTES = 103;
+// macOS allows 104 bytes with the terminator, and removeIfStale() adds a 7-byte suffix.
+const MAX_SOCKET_PATH_BYTES = 96;
 const MESSAGE_PATH = /^\/sessions\/([^/]+)\/messages$/;
 // No brackets or line breaks, so a source cannot break out of its label.
 const SOURCE = /^[\w.:/@# -]{1,64}$/;
@@ -142,6 +142,27 @@ function socketIsLive(file: string): Promise<boolean> {
   });
 }
 
+/**
+ * Remove a socket file left by a crashed process. Another process may replace the file with its own
+ * live socket at any moment, so move the file aside, check it again there, and put a live one back.
+ */
+async function removeIfStale(file: string): Promise<boolean> {
+  if (await socketIsLive(file)) return false;
+  const aside = `${file}.${randomBytes(3).toString('hex')}`;
+  try {
+    await rename(file, aside);
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return true;
+    throw error;
+  }
+  if (await socketIsLive(aside)) {
+    await rename(aside, file);
+    return false;
+  }
+  await rm(aside, { force: true });
+  return true;
+}
+
 function exists(file: string): Promise<boolean> {
   return access(file).then(
     () => true,
@@ -225,19 +246,16 @@ export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) 
     copy = copyToClipboard,
   } = options;
   let stopCurrent: (() => void) | undefined;
-  let running = false;
 
   /**
    * sendUserMessage() returns nothing and only reports failures in the UI, so check first for the
    * states in which Pi would drop the message. Returns the reason, or undefined if it can be sent.
    */
   function whyNotReady(ctx: ExtensionContext): string | undefined {
-    if (ctx.isIdle()) {
-      running = false;
-      return ctx.model ? undefined : 'No model is selected in this session';
-    }
-    // Pi queues messages during a run. Busy without a run means /compact or a branch summary.
-    return running ? undefined : 'Pi is compacting or just starting a turn';
+    if (ctx.isIdle()) return ctx.model ? undefined : 'No model is selected in this session';
+    // Pi queues messages while the agent runs. Busy without a signal means that it is compacting,
+    // or between runs, where a message could be dropped.
+    return ctx.signal ? undefined : 'Pi is compacting or between turns';
   }
 
   async function receive(
@@ -245,6 +263,7 @@ export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) 
     res: ServerResponse,
     ctx: ExtensionContext,
     sessionId: string,
+    isStopped: () => boolean,
   ) {
     const raw = await readBody(req);
     if (raw === undefined) {
@@ -276,7 +295,7 @@ export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) 
       return;
     }
     const text = source === undefined ? message : `[webhook: ${source.trim()}] ${message}`;
-    const problem = whyNotReady(ctx);
+    const problem = isStopped() ? 'The session is closing' : whyNotReady(ctx);
     if (problem) {
       reply(res, 503, { error: `${problem}. Nothing was sent; try again later.` });
       return;
@@ -299,7 +318,7 @@ export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) 
       if (binding || stopped) return;
       binding = true;
       try {
-        // If two processes recover the same stale socket, one can delete the other's. Rebind then.
+        // Another process that checks for a stale socket can briefly move this one. Rebind if it is gone.
         if (sessionServer && !(await exists(file))) {
           close(sessionServer);
           sessionServer = undefined;
@@ -316,15 +335,14 @@ export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) 
         }
         if (!sessionServer && !stopped) {
           const server = createServer((req, res) => {
-            receive(req, res, ctx, sessionId).catch(() =>
+            receive(req, res, ctx, sessionId, () => stopped).catch(() =>
               reply(res, 503, { error: 'The session is closing. Nothing was sent.' }),
             );
           });
           let bound = await listen(server, { path: file });
           // A crashed process leaves its socket file behind. A live one means that the same
           // session is open in another Pi process, which keeps receiving its messages.
-          if (!bound && !(await socketIsLive(file)) && !stopped) {
-            await rm(file, { force: true });
+          if (!bound && !stopped && (await removeIfStale(file)) && !stopped) {
             bound = await listen(server, { path: file });
           }
           if (bound) sessionServer = server;
@@ -374,14 +392,6 @@ export function createSessionWebhook(pi: ExtensionAPI, options: WebhookOptions) 
   pi.on('session_shutdown', () => {
     stopCurrent?.();
     stopCurrent = undefined;
-  });
-
-  pi.on('before_agent_start', () => {
-    running = true;
-  });
-
-  pi.on('agent_settled', () => {
-    running = false;
   });
 
   pi.registerCommand('webhook', {
