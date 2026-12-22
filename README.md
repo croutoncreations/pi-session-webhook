@@ -13,7 +13,7 @@ The agent might be in the middle of a task, or it might have finished and be sit
 **1. Install the extension**
 
 ```bash
-pi install git:github.com/croutoncreations/pi-session-webhook
+pi install npm:pi-session-webhook
 ```
 
 **2. Open Pi and run `/webhook`**
