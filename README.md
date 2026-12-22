@@ -2,7 +2,9 @@
 
 **Let your other tools message a running [Pi](https://pi.dev) coding agent session: CI, deploys, bots, scripts or other agents.**
 
-Your agent is in the middle of a task, and something happens somewhere else: CI fails, a deploy finishes, another bot completes its work. This Pi extension gives every session a local webhook. One HTTP request puts the news into the session as a user message, and the agent acts on it.
+Something happens that your agent should know about: CI fails, a deploy finishes, another bot completes its work. This Pi extension gives every open session a local webhook. One HTTP request puts the news into the session as a user message, and the agent acts on it.
+
+The agent might be in the middle of a task, or it might have finished and be sitting idle. Either way, the message goes to the session that did the work, so the agent can follow up with the context it already has instead of starting from scratch.
 
 ![A message sent from another terminal arrives in a Pi session, and the agent fixes the failing test](https://raw.githubusercontent.com/jfox85/pi-session-webhook/main/assets/demo.gif)
 
