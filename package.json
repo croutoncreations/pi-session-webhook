@@ -1,0 +1,47 @@
+{
+  "name": "pi-session-webhook",
+  "version": "0.1.0",
+  "description": "Send a message into a running Pi coding agent session from any script, CI job or webhook.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Jon Fox",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jfox85/pi-session-webhook.git"
+  },
+  "homepage": "https://github.com/jfox85/pi-session-webhook#readme",
+  "bugs": "https://github.com/jfox85/pi-session-webhook/issues",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "pi-coding-agent",
+    "webhook",
+    "coding-agent",
+    "ai-agent",
+    "automation",
+    "ci"
+  ],
+  "files": [
+    "extensions",
+    "CHANGELOG.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/session-webhook.ts"
+    ]
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.11.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0"
+  }
+}
