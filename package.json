@@ -1,7 +1,7 @@
 {
   "name": "pi-session-webhook",
   "version": "0.1.0",
-  "description": "Send a message into a running Pi coding agent session from any script, CI job or webhook.",
+  "description": "Let CI, bots, scripts and other agents send messages into a running Pi coding agent session.",
   "type": "module",
   "license": "MIT",
   "author": "Jon Fox",
@@ -30,7 +30,7 @@
     "extensions": [
       "./extensions/session-webhook.ts"
     ],
-    "image": "https://raw.githubusercontent.com/jfox85/pi-session-webhook/main/assets/demo.gif",
+    "image": "https://raw.githubusercontent.com/jfox85/pi-session-webhook/main/assets/social-card.png",
     "video": "https://raw.githubusercontent.com/jfox85/pi-session-webhook/main/assets/demo.mp4"
   },
   "engines": {

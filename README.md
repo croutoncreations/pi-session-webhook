@@ -1,10 +1,10 @@
 # pi-session-webhook
 
-**Send a message into a running [Pi](https://pi.dev) coding agent session from any script, CI job or webhook.**
+**Let your other tools message a running [Pi](https://pi.dev) coding agent session: CI, deploys, bots, scripts or other agents.**
 
-Your agent is halfway through a task, and something happens somewhere else: CI fails, a deploy finishes, a long job ends. With this Pi extension, one HTTP request puts that news into the session as a user message, and the agent acts on it.
+Your agent is in the middle of a task, and something happens somewhere else: CI fails, a deploy finishes, another bot completes its work. This Pi extension gives every session a local webhook. One HTTP request puts the news into the session as a user message, and the agent acts on it.
 
-![A curl command in one terminal sends a message to a Pi session in another](https://raw.githubusercontent.com/jfox85/pi-session-webhook/main/assets/demo.gif)
+![A message sent from another terminal arrives in a Pi session, and the agent fixes the failing test](https://raw.githubusercontent.com/jfox85/pi-session-webhook/main/assets/demo.gif)
 
 ## Quick start
 
@@ -18,7 +18,7 @@ pi install npm:pi-session-webhook
 
 It copies a ready-to-run `curl` command for that session to your clipboard.
 
-**3. Paste it into another terminal**
+**3. Try it from another terminal**
 
 ```bash
 curl -X POST http://127.0.0.1:7788/sessions/<session-id>/messages \
@@ -28,17 +28,56 @@ curl -X POST http://127.0.0.1:7788/sessions/<session-id>/messages \
 
 The message appears in your Pi session and the agent starts working on it.
 
+**4. Connect your own tools**
+
+`curl` is just the quickest way to see it work. Send the same request from whatever should reach your agent. [See examples](#connect-your-tools).
+
 Requires macOS or Linux and Node 22.19 or later. Tested with Pi 1.11. Sessions that were already open need `/reload` after you install.
 
-## What you can use it for
+## Connect your tools
 
-- **CI/CD:** tell the agent that a build or deploy failed, and include the log.
-- **Long-running jobs:** wake the agent when a test suite, migration or training run ends.
-- **File watchers and cron jobs:** start a turn when something changes, or on a schedule.
-- **Other agents:** let one coding agent hand work or results to another.
-- **Chat bots and home-made tools:** anything that can make an HTTP request can prompt Pi.
+Anything that can send an HTTP request can message your agent:
 
-For example, have the agent start a slow job and carry on. Commands that Pi runs have the session ID in `$PI_SESSION_ID`:
+- **CI/CD:** a build or deploy fails, and the agent gets the log and starts on a fix.
+- **Other agents:** a review or research bot finishes and hands over its results.
+- **Chat bots:** a message in Slack or Discord becomes a task for the agent.
+- **Long-running jobs:** a test suite, migration or training run ends and wakes the agent.
+- **Monitoring, file watchers and cron jobs:** something changes, or it's time for a check.
+
+### Give the session a fixed ID
+
+Session IDs are random by default. For a tool that calls the same session every time, choose the ID when you start Pi:
+
+```bash
+pi --session-id my-app
+```
+
+Run the same command in the same folder to return to that session later.
+
+### From a bot or service
+
+This Node.js example works in any bot or service on the same computer:
+
+```js
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+
+const token = await readFile(`${homedir()}/.pi/agent/session-webhook/token`, 'utf8');
+
+const response = await fetch('http://127.0.0.1:7788/sessions/my-app/messages', {
+  method: 'POST',
+  headers: { Authorization: `Bearer ${token.trim()}` },
+  body: JSON.stringify({
+    message: 'The review bot finished. Please address its comments in review.md.',
+    source: 'review-bot',
+  }),
+});
+if (!response.ok) throw new Error(await response.text());
+```
+
+### From a job the agent started
+
+The agent can start a slow job, carry on, and hear back when it ends. Commands that Pi runs have the session ID in `$PI_SESSION_ID`:
 
 ```bash
 (npm run test:slow > slow.log 2>&1
@@ -46,6 +85,10 @@ For example, have the agent start a slow job and carry on. Commands that Pi runs
    -H "Authorization: Bearer $(cat ~/.pi/agent/session-webhook/token)" \
    -d '{"message":"The slow tests finished. Results are in slow.log.","source":"tests"}') &
 ```
+
+### From another computer or a cloud service
+
+Use a tunnel. See [Receive webhooks from the internet](#receive-webhooks-from-the-internet).
 
 ## API
 
@@ -73,7 +116,7 @@ Pi doesn't confirm that a turn has started. After a `202`, a message can still b
 ## How it works
 
 ```
-curl ──► 127.0.0.1:7788 ──► checks the token ──► Unix socket for that session ──► Pi
+Your tool ──► 127.0.0.1:7788 ──► checks the token ──► Unix socket for that session ──► Pi
 ```
 
 Each open session listens on its own private Unix socket. The first Pi process to start also opens port 7788 and passes each request to the right session. If that process exits, another one takes over within a few seconds. There is no separate server to run, and the extension has no runtime dependencies.
